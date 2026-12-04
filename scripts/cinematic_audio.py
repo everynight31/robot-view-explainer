@@ -258,8 +258,77 @@ def _effects(duration, cues):
     return audio
 
 
+def _music(duration, marks=(), bpm=100):
+    """Original synthesized bed: soft kick, ticking hats, sub bass and a pad.
+
+    Chapter marks get a short riser and an impact so cuts land on the music.
+    """
+    count = round(duration * RATE)
+    out = np.zeros(count, dtype=np.float32)
+    rng = np.random.default_rng(31)
+    beat = 60.0 / bpm
+
+    def add(sig, at, gain):
+        i = round(at * RATE)
+        if 0 <= i < count:
+            n = min(len(sig), count - i)
+            out[i : i + n] += sig[:n] * gain
+
+    def tt(d):
+        return np.arange(round(d * RATE), dtype=np.float32) / RATE
+
+    t = tt(0.35)
+    kick = np.sin(2 * np.pi * np.cumsum(48 + 90 * np.exp(-t * 30)) / RATE) * np.exp(-t * 9)
+    t = tt(0.04)
+    hat = rng.standard_normal(len(t)).astype(np.float32)
+    hat = (hat - np.convolve(hat, np.ones(4) / 4, mode="same")) * np.exp(-t * 110)
+    roots = (55.0, 43.65, 65.41, 49.0)
+    chords = ((220, 261.6, 329.6), (174.6, 220, 261.6), (196, 261.6, 329.6), (196, 246.9, 293.7))
+    bar = 4 * beat
+    n_beats = int(duration / beat) + 1
+    for b in range(n_beats):
+        at = b * beat
+        add(kick, at, 0.32 if b % 4 == 0 else 0.22)
+        add(hat, at + beat / 2, 0.05)
+        add(hat, at + beat / 4, 0.02)
+        add(hat, at + 3 * beat / 4, 0.02)
+        r = roots[int(at // bar) % 4]
+        tb = tt(beat * 0.45)
+        bass = np.sin(2 * np.pi * r * tb) * np.minimum(1, tb / 0.01) * np.exp(-tb * 4)
+        add(bass.astype(np.float32), at + beat / 2, 0.16)
+    for k in range(int(duration / bar) + 1):
+        at = k * bar
+        tp = tt(bar + 0.2)
+        ch = chords[k % 4]
+        pad = sum(np.sin(2 * np.pi * f * tp + i) + 0.5 * np.sin(2 * np.pi * f * 1.003 * tp) for i, f in enumerate(ch))
+        env = np.minimum(1, tp / 0.6) * np.minimum(1, (bar + 0.2 - tp) / 0.6)
+        add((pad * env / 6).astype(np.float32), at, 0.06)
+    for m in marks:
+        tr = tt(0.8)
+        noise = rng.standard_normal(len(tr)).astype(np.float32)
+        noise = np.convolve(noise, np.ones(6) / 6, mode="same") * (tr / 0.8) ** 2
+        add(noise, m - 0.8, 0.08)
+        ti = tt(1.2)
+        boom = np.sin(2 * np.pi * np.cumsum(32 + 60 * np.exp(-ti * 7)) / RATE) * np.exp(-ti * 3)
+        add(boom.astype(np.float32), m, 0.30)
+    fade = min(count // 2, round(1.2 * RATE))
+    if fade:
+        out[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+        out[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32) ** 2
+    return out
+
+
 def build_audio(
-    cues, duration, output, *, narration=None, voice="auto", effects=True, ffmpeg=None
+    cues,
+    duration,
+    output,
+    *,
+    narration=None,
+    voice="auto",
+    effects=True,
+    ffmpeg=None,
+    music=False,
+    marks=(),
 ):
     """Render 48 kHz mono WAV. Cue times are seconds on the final video timeline.
 
@@ -289,6 +358,7 @@ def build_audio(
         if effects
         else np.zeros(round(duration * RATE), dtype=np.float32)
     )
+    bed_music = _music(duration, marks) if music else None
     output = Path(output).resolve()
     if narration is not None and Path(narration).resolve() == output:
         raise ValueError("混音输出需要和提供的配音文件使用不同路径")
@@ -297,6 +367,7 @@ def build_audio(
         "mode": "effects" if effects else "silence",
         "speaker": None,
         "effects": bool(effects),
+        "music": bool(music),
         "sample_rate_hz": RATE,
         "segments": [],
         "warnings": [],
@@ -346,6 +417,18 @@ def build_audio(
                 status.update(mode="synthesized", speaker=speaker)
         elif voice == "required":
             raise ValueError("需提供至少一句解说或已配好的 WAV")
+        if bed_music is not None:
+            # Duck the bed under spoken lines so narration stays in front.
+            duck = np.ones(len(bed), dtype=np.float32)
+            spans = [
+                (s["start_s"], s["spoken_end_s"]) for s in status["segments"]
+            ] or ([(0.0, duration)] if narration else [])
+            for a, b in spans:
+                duck[round(a * RATE) : round(b * RATE)] = 0.45
+            duck = np.convolve(duck, np.ones(2400) / 2400, mode="same").astype(np.float32)
+            bed[: len(bed_music)] += bed_music[: len(bed)] * duck[: len(bed_music)]
+            if status["mode"] == "silence":
+                status["mode"] = "music"
         peak = float(np.max(np.abs(bed)))
         if peak > 0.94:
             bed *= 0.94 / peak

@@ -455,12 +455,14 @@ def parse_args():
     )
     p.add_argument(
         "--style",
-        choices=("film", "analysis"),
-        default="film",
-        help="竖屏分镜短片或同步分析双视图",
+        choices=("story", "film", "analysis"),
+        default="story",
+        help="story：五章故事版（默认）；film：六镜头精简版；analysis：同步分析双视图",
     )
     p.add_argument("--fps", type=int, help="默认短片 24 fps，分析视图 15 fps")
-    p.add_argument("--duration", type=float, help="分镜短片时长（秒），默认 34")
+    p.add_argument(
+        "--duration", type=float, help="短片时长（秒），故事版默认 60，精简版默认 34"
+    )
     p.add_argument(
         "--voice",
         choices=("auto", "required", "none"),
@@ -473,6 +475,30 @@ def parse_args():
         "--intro-video", type=Path, help="可选自有实拍片段，用作开场转入三维模型"
     )
     p.add_argument(
+        "--outro-video", type=Path, help="可选自有实拍片段，故事版结尾从三维切回实拍"
+    )
+    p.add_argument(
+        "--intro-seconds", type=float, default=2.0, help="故事版片头实拍时长，默认 2 秒"
+    )
+    p.add_argument(
+        "--outro-seconds", type=float, default=2.5, help="故事版片尾实拍时长，默认 2.5 秒"
+    )
+    p.add_argument(
+        "--drive",
+        choices=("mecanum", "diff"),
+        default="mecanum",
+        help="故事版执行章的底盘示意：麦克纳姆四轮或差速两轮",
+    )
+    p.add_argument(
+        "--control-hz", type=int, default=40, help="故事版执行章的示意控制频率"
+    )
+    p.add_argument("--no-music", action="store_true", help="故事版不加背景配乐")
+    p.add_argument(
+        "--preview",
+        type=lambda v: [float(x) for x in v.split(",") if x.strip()],
+        help="只导出这些秒数的 PNG 预览，例如 3,15,40，不生成视频",
+    )
+    p.add_argument(
         "--size", type=dimensions, help="默认短片 720x1280，分析视图 1280x720"
     )
     p.add_argument("--font", help="中文字体路径")
@@ -483,18 +509,24 @@ def parse_args():
 
 
 def run(args):
-    film = args.style == "film"
+    story = args.style == "story" and args.mode != "trace"
+    film = args.style in ("film", "story")
     args.size = args.size or ((720, 1280) if film else (1280, 720))
     args.fps = args.fps if args.fps is not None else (24 if film else 15)
+    if not story and (args.outro_video or args.preview):
+        raise ValueError("片尾实拍与 --preview 适用于 --style story")
+    if story and not (1 <= args.control_hz <= 1000):
+        raise ValueError("--control-hz 应在 1–1000 之间")
     if film:
-        args.duration = 34.0 if args.duration is None else args.duration
-        if not 12 <= args.duration <= 180:
-            raise ValueError("分镜短片时长支持 12–180 秒")
+        args.duration = (60.0 if story else 34.0) if args.duration is None else args.duration
+        low = 30 if story else 12
+        if not low <= args.duration <= 180:
+            raise ValueError(f"该风格时长支持 {low}–180 秒")
         if args.narration and (args.silent or args.voice == "none"):
             raise ValueError("使用自有旁白时，请移除静音或关闭旁白选项")
         if args.silent and args.voice == "required":
             raise ValueError("静音与必须生成旁白不能同时使用")
-        for asset in (args.narration, args.intro_video):
+        for asset in (args.narration, args.intro_video, args.outro_video):
             if asset and not asset.is_file():
                 raise ValueError(f"找不到素材 {asset}")
     elif (
@@ -503,7 +535,7 @@ def run(args):
         or args.intro_video
         or args.voice != "auto"
     ):
-        raise ValueError("旁白、片头和成片时长选项适用于 --style film")
+        raise ValueError("旁白、片头和成片时长选项适用于 --style story 或 film")
     if not film and args.size[0] < args.size[1]:
         raise ValueError("双视图分析请使用横屏")
     output = args.output.resolve()
@@ -515,7 +547,7 @@ def run(args):
         raise ValueError("成片需要使用不同于输入的 MP4 路径")
     if output.is_dir() or json_path.is_dir():
         raise ValueError("输出目标与已有目录重名，请指定文件名")
-    if not args.force and (output.exists() or json_path.exists()):
+    if not args.force and not args.preview and (output.exists() or json_path.exists()):
         raise ValueError("输出 MP4 或 JSON 已存在，请换名或使用 --force")
     if not (0 < args.sample_fps <= 60 and 1 <= args.fps <= 60):
         raise ValueError("采样率应在 (0,60] 之间，成片帧率应在 [1,60] 之间")
@@ -537,6 +569,11 @@ def run(args):
         trace = args.mode == "trace" or (
             args.mode == "auto" and not any(p is not None for p in points)
         )
+        if story and trace:
+            # The story chapters need a moving robot; a drawn route uses the film edit.
+            story = False
+            if args.preview:
+                raise ValueError("静态路线没有移动标记，--preview 仅适用于故事版")
         static_path = []
         branches = []
         observed = [p for p in points if p is not None]
@@ -683,10 +720,34 @@ def run(args):
             ],
         }
         output.parent.mkdir(parents=True, exist_ok=True)
+        if story and args.preview:
+            from story_film import render_story
+
+            result = render_story(
+                args, capture, reader, report, static_path, endpoints, output, encoding,
+                preview=args.preview,
+            )
+            for path in result["preview"]:
+                print(path)
+            return
         with output_staging(output.parent) as tmp:
             video_tmp = Path(tmp) / "video.mp4"
             json_tmp = Path(tmp) / "analysis.json"
-            if film:
+            if story:
+                from story_film import render_story
+
+                report["film"] = render_story(
+                    args,
+                    capture,
+                    reader,
+                    report,
+                    static_path,
+                    endpoints,
+                    video_tmp,
+                    encoding,
+                )
+                frame_count = report["film"]["frame_count"]
+            elif film:
                 from cinematic_film import render_film
 
                 report["film"] = render_film(
