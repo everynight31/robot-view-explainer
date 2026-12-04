@@ -1,0 +1,4 @@
+interface:
+  display_name: "机器人路径解析"
+  short_description: "将导航录屏剪成带中文解说的竖屏三维短片，展示扫描、规划与原片轨迹"
+  default_prompt: "用 $robot-view-explainer 将我上传的导航录屏做成竖屏三维讲解短片，展示扫描、障碍膨胀、距离场和实际路径回放。"
